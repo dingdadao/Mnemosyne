@@ -37,6 +37,11 @@ def mnemosyne(action, token, url, **kw):
 
 **AI 每次成功登录/认证后，自动记录到 Mnemosyne。**
 
+> ⚠️ 写入侧脱敏（`redactSensitive`）只覆盖 `sk-`/`ak-`、`AKIA…`、`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`、
+> `Bearer …`、PEM 私钥、`user:pass@`、`密码/口令/密钥` 等固定格式。
+> **细粒度 PAT（`github_pat_…`）、JWT、Redis/SQL 连接串都漏网。** 2026-11-23 的泄漏就是
+> `github_pat_…` 原样入库后被别的 owner 读到。存之前自己截断成 `ghp_16C7…B4a`，完整值放密码管理器。
+
 ### 记录格式（通用）
 
 ```
@@ -202,35 +207,49 @@ cp /tmp/mn/plugins/memory/mnemosyne/* /root/.hermes/hermes-agent/plugins/memory/
 ```json
 {
   "content": "...",
-  "owner": "dingshuangdao",
   "visibility": "shared"
 }
 ```
+
+**不要再传 `owner`**（v3.4 起服务端按令牌身份落库，传了会被忽略；只有 master 令牌可以显式指定）。
 
 ### 搜索
 
 ```json
 {
   "query": "...",
-  "owner": "dingshuangdao",
   "include": ["own", "shared"]
 }
 ```
 
-返回 = owner=dingshuangdao 的私有条目 ∪ visibility=shared 的条目
+返回 = **令牌 owner** 的私有条目 ∪ visibility=shared ∪ visibility=public。
+
+- 不传 `owner`；传了也忽略。要按别人视角查，只有 master 能用 `view_owner`：
+
+```json
+{ "query": "...", "view_owner": "dingshuangdao" }
+```
+
+- `include` 只认 `own` / `shared` / `public`，`"all"` 已在 v3.4 废止（旧版本能靠它读全库）。
 
 ### 权限
 
-- `private`: 只有 owner 能读写
-- `shared`: owner 读写，其他人可读
-- `public`: 所有人可读写
+| visibility | 读 | 写 |
+|---|---|---|
+| `private` | 只有 owner | 只有 owner |
+| `shared` | 所有令牌 | owner，或持 `can_write_shared` 的令牌 |
+| `public` | 所有令牌 | owner，或持 `can_write_public` 的令牌 |
 
-写入 shared/public 需要 token 有 `can_write_shared` 权限。
+三条硬规则（v3.4 起由服务端强制，不看请求体）：
+
+1. **归属 = 令牌绑定的 owner**。`body.owner` 只对 master 有效。
+2. **读别人的私有条目一律 404**，不是 403 —— 不给出存在性信号。
+3. **update / delete 只能动自己的**；master 例外。改 `owner`/`visibility` 只有 master 能做。
 
 ### 迁移
 
 ```
-POST /memory/migrate-owner
+POST /memory/migrate-owner            # master only（v3.4 起）
 { "from_workspace": "default", "default_owner": "admin", "visibility": "private" }
 ```
 
@@ -268,6 +287,8 @@ MNEMOSYNE_OWNER=dingshuangdao
 
 ### 创建受限 Token
 
+**master only**（v3.4 起）。受限令牌不能再铸造令牌——旧版本任何令牌都能调，等于永久后门。
+
 ```bash
 POST /admin/token/create
 {
@@ -279,6 +300,8 @@ POST /admin/token/create
 ```
 
 ### 迁移 Owner
+
+**master only**（v3.4 起）。这个端点一条 SQL 改归属，历史上任何令牌都能把别人的记录改成自己的。
 
 ```bash
 POST /memory/migrate-owner
@@ -297,8 +320,13 @@ POST /memory/migrate-owner
 
 ```bash
 DELETE /memory/delete?id=mem_xxx
+# 也接受请求体：DELETE /memory/delete  {"id":"mem_xxx"}
 # 响应: { "id": "mem_xxx", "status": "deleted" }
+# 删别人的 / 不存在 → 404
 ```
+
+v3.4 前：query 传 id 会因裸外键报 `FOREIGN KEY constraint failed`（要先清 `memory_entities`/`relations`），
+body 传 id 则拿到 `undefined` —— 删 0 行还返回 `deleted`。两个都已修。
 
 ## 认证模型
 
@@ -307,9 +335,15 @@ DELETE /memory/delete?id=mem_xxx
 2. **受限 Token**（/admin/token/create 创建）— 权限由 can_write_shared 决定
 
 认证流程：
-- 主 token 哈希 === TOKEN_HASH → 通过，身份 admin
-- 否则查 owner_tokens 表 → 通过，身份为表里的 owner
+- 主 token 哈希 === TOKEN_HASH → 通过，身份 admin，`isMaster = true`
+- 否则查 owner_tokens 表 → 通过，身份为表里的 owner，`isMaster = false`
 - 都不匹配 → 401
+
+`isMaster` 与 `callerOwner` **必须传进路由**（v3.4 修的就是这一步：旧代码算完 `callerOwner` 就丢了，
+所有端点只能靠 `body.owner` 判定，等于没有授权）。
+
+master 能做的、受限令牌不能做的：`/export`、`/audit`、`/backup`、`/memory/dream`、
+`/memory/consolidate`、`/memory/migrate-owner`、`/admin/token/create`、改 `owner`/`visibility`。
 
 ---
 
@@ -401,6 +435,9 @@ GET /memory/graph?entity=10.0.0.33
 
 ```bash
 ./deploy/smoke-test.sh https://mnemosyne.niao.fun YOUR_TOKEN
+
+# 多租户隔离回归（22 条断言，需要 master token）
+BASE=https://mnemosyne.niao.fun MASTER_TOKEN=xxx bash docs/fixes/isolation-test.sh
 ```
 
 15 项断言：服务存活、6 条召回探针（top1 命中）、多账户隔离、score、写入去重、extract、4 个端点、健康分。
@@ -419,7 +456,19 @@ GET /memory/graph?entity=10.0.0.33
 
 之前误判为 CDN CC 防护：实测公网与内网直连各打 110 次，都在第 ~100 次精确返回 429，
 与后端 `RATE_LIMIT_MAX=100` 吻合（旧值），且 429 响应体是 `{"error":"rate_limited"}`。
-403 + `server: ESA` 是撞了 429 后高频重试触发的次生 CC 拦截，根因在后端。
+
+**补充（2026-11-17，实测推翻上面"根因在后端"的说法）**：`403 + server: ESA` 有两条独立来源，
+限流只是其中一条。更常见的是 **ESA WAF 直接按请求体签名拦截**——内容里出现 `<script`、
+`onerror=`、`union select`、`or 1=1`、`../` 就立刻 403（无 JSON body，请求根本没到 Node），
+query 里带 IP（`/memory/graph?entity=10.0.0.33`）同样 403；反复命中后升级成 CC 拦截，
+那时全路径（含 `/`、`/health`）全 403。判别：带 JSON body 的 403 是后端的，光秃秃的 403 是 CDN 的。
+内网直连 `http://10.0.0.33:8790` 一律正常。复现步骤、签名表、修复方案见
+[`docs/403-esa-waf.md`](docs/403-esa-waf.md)。
+
+**已修复（2026-11-17 16:49）**：ESA 控制台加了规则「给记忆插件白名单」
+（`rule-18e8c8ee09ffc2b2-c3990`，条件 `URL 包含 /memory/`）。实测 `/memory/*` 全签名放行
+（`<script>`、`union select`、`or 1=1`、`../` 均 200），突发 30 次全 200。
+注意规则只覆盖 `/memory/`，健康检查用 `/memory/health`，`/health` 仍可能被 CC 拦。
 
 ---
 
@@ -447,3 +496,67 @@ GET /memory/graph?entity=10.0.0.33
 
 `POST /memory/search` 响应带 `fusion` 字段说明融合模式和扩展词数。
 smoke test 已加 3 条同义探针，共 18 项断言。
+
+---
+
+## v3.4：身份下沉到路由（2026-11-23 安全修复）
+
+### 症状
+
+任意一个有效令牌（包括受限令牌）都能：
+
+- `GET /memory/recent`、`/memory/timeline`、`/memory/get?id=` 读到别人的 `private` 条目
+- `POST /memory/search`、`/memory/brief` 不带 `owner` 时拿到整个 workspace
+- `GET /export` 一次拉走全库（跨 workspace）
+- `PUT /memory/update`、`DELETE /memory/delete` 改删别人的记录
+- `POST /memory/migrate-owner` 把别人的记录改成自己的
+- `POST /admin/token/create` 给自己铸造新令牌
+- `POST /memory/dream`、`/memory/consolidate` 让全库重复条目批量 `archived`
+
+### 根因
+
+```js
+// 旧代码：身份算出来就丢了
+const callerOwner = ownerRow ? ownerRow.owner : 'admin';   // :398
+const result = await route(path, method, query, body, clientIp, userAgent, providedToken); // :421 不带身份
+async function route(path, method, query, body, clientIp, userAgent, callerToken) {        // :430 收不到
+  const owner = body.owner || workspaceId;                 // :445 归属由客户端填
+```
+
+过滤只在 search / brief 里存在，而且用的是 `body.owner`——客户端不传就是"不过滤"。
+自带插件（`plugin/index.js`）只在 save 时传 owner，所有读请求都不传，所以**默认路径就是全库读**。
+
+### 修复后的语义
+
+| 场景 | 行为 |
+|---|---|
+| 读自己的 | 正常 |
+| 读别人的 `shared` / `public` | 正常 |
+| 按 id 读别人的 `private` | **404**（不是 403，不给存在性信号） |
+| 按 id 读别的 workspace 的条目 | 只要过归属判定就允许（同一个身份跨 workspace） |
+| 写别人的 | 404 |
+| 改 `owner` / `visibility` | 403，只有 master |
+| `/export` `/audit` `/backup` `/dream` `/consolidate` `/migrate-owner` `/admin/token/create` | 403，只有 master |
+| `include: ["all"]` | 已废止，按白名单忽略 |
+| master 想按别人视角看 | 加 `view_owner` |
+
+### 迁移清单
+
+1. 升级服务端（本仓库 `server/index.js` 已含补丁，见 `docs/fixes/tenant-isolation.patch`）
+2. 每个使用者用 master 签发自己的令牌，把 profile 里的 `mnemosyneToken` 换掉，并显式设 `mnemosyneOwner`
+3. master 只留给 default profile；`backup.sh` 这类运维脚本继续用 `data/.token`
+4. 客户端不再传 `owner`（传了也被忽略）；save 的归属由令牌决定
+5. 跑 `docs/fixes/isolation-test.sh`，期望 22/22
+
+### 部署记录（2026-11-23 18:03 CST）
+
+- 目标：PVE LXC 108 `Mnemosyne`，`/opt/mnemosyne`，systemd，Node v22.11.0
+- 备份：`data/backups/pre-deploy-tenant-isolation.db`（210 条，integrity ok）
+- 回滚：`cp -a index.js.bak-20261123-1810 index.js && systemctl restart mnemosyne`
+- 验证：生产克隆库 22/22、线上一次性探针 12/12、master 冒烟全通
+- 报告：`docs/security-audit-2026-11-23.md`
+
+### 还没做的（Phase 2）
+
+`owner_tokens` 加 `is_master` 列（现在靠 owner 名 `admin` 有碰撞风险）、workspace 绑令牌、
+令牌过期与吊销、`audit_log` 加 actor、监听收到 `127.0.0.1` + TLS、CORS 从 `*` 收敛。

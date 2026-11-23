@@ -60,6 +60,48 @@ function canWriteShared(token, visibility) {
   return row.can_write_shared === 1;
 }
 
+// === Tenant isolation (v3.3) ==========================================
+// 归属只认 token 绑定的身份（ctx.callerOwner），客户端传的 owner 一律不参与判定。
+// 可见性：自己的全可见；别人的只读 shared / public。master 走全部，可用 view_owner 收窄。
+const DEFAULT_INCLUDE = ['own', 'shared', 'public'];
+const VISIBILITIES = ['private', 'shared', 'public'];
+
+function memOwner(m) {
+  return (m && m.owner && m.owner !== '') ? m.owner : (m ? m.workspace_id : '');
+}
+
+function memVis(m) {
+  return (m && m.visibility) ? m.visibility : 'private';
+}
+
+function parseInclude(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return DEFAULT_INCLUDE;
+  const picked = raw.filter(x => DEFAULT_INCLUDE.includes(x));
+  return picked.length ? picked : DEFAULT_INCLUDE;
+}
+
+function filterVisible(rows, ctx, include = DEFAULT_INCLUDE, viewOwner = '') {
+  if (ctx.isMaster && !viewOwner) return rows;
+  const owner = ctx.isMaster ? viewOwner : ctx.callerOwner;
+  return rows.filter(m => {
+    if (memOwner(m) === owner) return true;
+    const v = memVis(m);
+    return (v === 'shared' && include.includes('shared')) || (v === 'public' && include.includes('public'));
+  });
+}
+
+function canMutate(m, ctx) {
+  return ctx.isMaster || memOwner(m) === ctx.callerOwner;
+}
+
+function requireMaster(ctx, what) {
+  if (!ctx.isMaster) throw { status: 403, message: what + ' requires the master token' };
+}
+
+function viewOwnerOf(ctx, body, query) {
+  return ctx.isMaster ? (body.view_owner || query.view_owner || '') : '';
+}
+
 // === Evolution helpers (v3.2) ==========================================
 
 // Opt-in: distill "User: ...\nAssistant: ..." chat text into discrete facts.
@@ -404,7 +446,7 @@ const server = createServer(async (req, res) => {
 
   // Parse body
   let body = {};
-  if (req.method === 'POST' || req.method === 'PUT') {
+  if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -418,7 +460,7 @@ const server = createServer(async (req, res) => {
 
   // Route
   try {
-    const result = await route(path, req.method, query, body, clientIp, userAgent, providedToken);
+    const result = await route(path, req.method, query, body, clientIp, userAgent, providedToken, { callerOwner, isMaster });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(result, null, 2));
   } catch (err) {
@@ -427,7 +469,7 @@ const server = createServer(async (req, res) => {
   }
 });
 
-async function route(path, method, query, body, clientIp, userAgent, callerToken) {
+async function route(path, method, query, body, clientIp, userAgent, callerToken, ctx = { callerOwner: 'admin', isMaster: false }) {
   const workspaceId = query.workspace || body.workspace || 'default';
   let redactedCount = 0;
 
@@ -442,7 +484,8 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
     const redactedSummary = body.summary ? redactSensitive(body.summary) : null;
     const finalSummary = redactedSummary || autoSummarize(redactedContent, 2);
 
-    const owner = body.owner || workspaceId;
+    // v3.3: 归属来自 token 绑定的身份；只有 master 可以显式指定 owner
+    const owner = ctx.isMaster ? (body.owner || ctx.callerOwner) : ctx.callerOwner;
     const visibility = body.visibility || 'private';
 
     if ((visibility === 'shared' || visibility === 'public') && !canWriteShared(callerToken, visibility)) {
@@ -518,6 +561,10 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
   if (path === '/memory/get' && method === 'GET') {
     const mem = stmts.getMemory.get(query.id);
     if (!mem) throw { status: 404, message: 'Memory not found' };
+    // v3.3: 按 id 直取同样要过可见性；不可见一律 404，避免成为存在性探针
+    if (filterVisible([mem], ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query)).length === 0) {
+      throw { status: 404, message: 'Memory not found' };
+    }
     const sup = supersedeMap([mem.id])[mem.id];
     if (sup) { mem.superseded_by = sup.by; mem.relation = sup.type; }
     mem.tags = JSON.parse(mem.tags || '[]');
@@ -539,19 +586,11 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
     const budget = Math.min(Math.max(parseInt(body.budget, 10) || 1200, 300), 4000);
     const limit = Math.min(Math.max(parseInt(body.limit, 10) || 40, 5), 80);
 
-    // 与 search 一致的可见性过滤（owner + visibility）
-    const owner = body.owner || query.owner || '';
-    const include = body.include || ['own', 'shared'];
+    // v3.3: 与 search 同一套服务端过滤，owner 不再来自 body
     const allMemories = db.prepare("SELECT * FROM memories WHERE workspace_id = ? AND state = 'active'").all(workspaceId);
-    const visible = !owner ? allMemories : allMemories.filter(m => {
-      const memOwner = m.owner || m.workspace_id;
-      const memVis = m.visibility || 'private';
-      if (include.includes('own') && memOwner === owner) return true;
-      if (include.includes('shared') && memVis === 'shared') return true;
-      if (include.includes('public') && memVis === 'public') return true;
-      if (include.includes('all')) return true;
-      return false;
-    });
+    const visible = filterVisible(
+      allMemories, ctx, parseInclude(body.include), viewOwnerOf(ctx, body, query)
+    );
 
     let candidates;
     if (goal.trim()) {
@@ -590,23 +629,10 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
     }
     
     // Use v2 search engine (BM25 + decay + access boost)
-    // v3: filter by owner + include
-    const owner = body.owner || query.owner || '';
-    const include = body.include || ['own', 'shared'];
-    
-    let filtered = allMemories;
-    if (owner) {
-      filtered = allMemories.filter(m => {
-        const memOwner = m.owner || m.workspace_id;
-        const memVis = m.visibility || 'private';
-        
-        if (include.includes('own') && memOwner === owner) return true;
-        if (include.includes('shared') && memVis === 'shared') return true;
-        if (include.includes('public') && memVis === 'public') return true;
-        if (include.includes('all')) return true;
-        return false;
-      });
-    }
+    // v3.3: 身份来自 token；body.owner 不再参与，include 收窄到白名单，'all' 已废除
+    const filtered = filterVisible(
+      allMemories, ctx, parseInclude(body.include), viewOwnerOf(ctx, body, query)
+    );
     
     let searchResult = searchMemories(filtered, q, { kind, limit, offset });
 
@@ -634,34 +660,72 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
     const from = parseInt(query.from) || 0;
     const to = parseInt(query.to) || Math.floor(Date.now() / 1000);
     const limit = Math.min(parseInt(query.limit) || 50, 200);
-    const results = stmts.timelineQuery.all(workspaceId, from, to, limit);
-    return { range: { from, to }, count: results.length, results: results.map(m => ({ ...m, tags: JSON.parse(m.tags || '[]') })) };
+    const rows = filterVisible(
+      stmts.timelineQuery.all(workspaceId, from, to, Math.min(limit * 5, 1000)),
+      ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query)
+    ).slice(0, limit);
+    return { range: { from, to }, count: rows.length, results: rows.map(m => ({ ...m, tags: JSON.parse(m.tags || '[]') })) };
   }
 
   // GET /memory/recent
   if (path === '/memory/recent' && method === 'GET') {
     const limit = Math.min(parseInt(query.limit) || 10, 50);
-    const results = stmts.recentMemories.all(workspaceId, limit);
-    return { count: results.length, results: results.map(m => ({ ...m, tags: JSON.parse(m.tags || '[]') })) };
+    const rows = filterVisible(
+      stmts.recentMemories.all(workspaceId, Math.min(limit * 20, 1000)),
+      ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query)
+    ).slice(0, limit);
+    return { count: rows.length, results: rows.map(m => ({ ...m, tags: JSON.parse(m.tags || '[]') })) };
   }
 
   // PUT /memory/update
   if (path === '/memory/update' && method === 'PUT') {
+    const existing = stmts.getMemory.get(body.id);
+    if (!existing) throw { status: 404, message: 'Memory not found' };
+    if (!canMutate(existing, ctx)) throw { status: 404, message: 'Memory not found' };
+    if (body.visibility !== undefined && !VISIBILITIES.includes(body.visibility)) {
+      throw { status: 400, message: 'visibility must be private | shared | public' };
+    }
+    if (body.visibility !== undefined || body.owner !== undefined) {
+      // owner / visibility 是租户边界，只有 master 能改
+      requireMaster(ctx, 'Changing owner/visibility');
+      if ((body.visibility === 'shared' || body.visibility === 'public') && !canWriteShared(callerToken, body.visibility)) {
+        throw { status: 403, message: 'No permission to write ' + body.visibility + ' memories' };
+      }
+    }
     const redactedContent = body.content ? redactSensitive(body.content) : null;
     stmts.updateMemory.run(
       redactedContent, body.summary ? redactSensitive(body.summary) : null,
       body.kind, body.tags ? JSON.stringify(body.tags) : null,
       body.state, body.importance, body.id
     );
-    stmts.insertAudit.run('update', workspaceId, body.id, clientIp, userAgent, redactedContent ? 1 : 0);
-    return { id: body.id, status: 'updated' };
+    if (body.visibility !== undefined || body.owner !== undefined) {
+      db.prepare("UPDATE memories SET visibility = COALESCE(?, visibility), owner = COALESCE(?, owner), updated_at = unixepoch() WHERE id = ?")
+        .run(body.visibility === undefined ? null : body.visibility,
+             body.owner === undefined ? null : body.owner, body.id);
+    }
+    const after = stmts.getMemory.get(body.id);
+    stmts.insertAudit.run('update', existing.workspace_id, body.id, clientIp, userAgent, redactedContent ? 1 : 0);
+    return { id: body.id, status: 'updated', owner: memOwner(after), visibility: memVis(after) };
   }
 
   // DELETE /memory/delete
   if (path === '/memory/delete' && method === 'DELETE') {
-    stmts.deleteMemory.run(query.id);
-    stmts.insertAudit.run('delete', workspaceId, query.id, clientIp, userAgent, 0);
-    return { id: query.id, status: 'deleted' };
+    // ?id= 与 JSON body 两种传法都要生效：旧实现在 body 传 id 时拿到 undefined，
+    // 删 0 行却返回 deleted —— 假成功比报错更难查。
+    const delId = query.id || body.id;
+    if (!delId) throw { status: 400, message: 'id is required (query ?id= or JSON body)' };
+    const existing = stmts.getMemory.get(delId);
+    if (!existing) throw { status: 404, message: 'Memory not found' };
+    if (!canMutate(existing, ctx)) throw { status: 404, message: 'Memory not found' };
+    // memory_entities / relations 上是裸外键（没有 ON DELETE CASCADE）：先清链接表再删主表
+    const drop = db.transaction(() => {
+      db.prepare('DELETE FROM memory_entities WHERE memory_id = ?').run(delId);
+      db.prepare('DELETE FROM relations WHERE from_memory_id = ? OR to_memory_id = ?').run(delId, delId);
+      return stmts.deleteMemory.run(delId);
+    });
+    const info = drop();
+    stmts.insertAudit.run('delete', existing.workspace_id, delId, clientIp, userAgent, 0);
+    return { id: delId, status: info.changes ? 'deleted' : 'not_found' };
   }
 
   // POST /memory/relate
@@ -688,6 +752,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   // GET /audit
   if (path === '/audit' && method === 'GET') {
+    requireMaster(ctx, 'The audit log');
     const limit = Math.min(parseInt(query.limit) || 50, 200);
     const logs = db.prepare("SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT ?").all(limit);
     return { count: logs.length, logs };
@@ -695,6 +760,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   // GET /export
   if (path === '/export' && method === 'GET') {
+    requireMaster(ctx, 'Full export');
     return {
       format: 'mnemosyne/export', version: 1, exported_at: new Date().toISOString(),
       memories: stmts.getAllMemories.all(),
@@ -705,6 +771,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   // POST /backup
   if (path === '/backup' && method === 'POST') {
+    requireMaster(ctx, 'Backup');
     const backupDir = join(DATA_DIR, 'backups');
     mkdirSync(backupDir, { recursive: true });
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -718,7 +785,10 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   // GET /memory/health — Memory store health check
   if (path === '/memory/health' && method === 'GET') {
-    const allMemories = db.prepare("SELECT * FROM memories WHERE workspace_id = ? AND state = 'active'").all(workspaceId);
+    const allMemories = filterVisible(
+      db.prepare("SELECT * FROM memories WHERE workspace_id = ? AND state = 'active'").all(workspaceId),
+      ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query)
+    );
     const health = memoryHealth(allMemories);
     return { workspace: workspaceId, ...health };
   }
@@ -726,13 +796,17 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
   // GET /memory/duplicates — Find duplicate memories
   if (path === '/memory/duplicates' && method === 'GET') {
     const threshold = parseFloat(query.threshold) || 0.7;
-    const allMemories = db.prepare("SELECT id, content, kind, created_at FROM memories WHERE workspace_id = ? AND state = 'active'").all(workspaceId);
+    const allMemories = filterVisible(
+      db.prepare("SELECT id, content, kind, created_at FROM memories WHERE workspace_id = ? AND state = 'active'").all(workspaceId),
+      ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query)
+    );
     const duplicates = findDuplicates(allMemories, threshold);
     return { workspace: workspaceId, count: duplicates.length, duplicates };
   }
 
   // POST /memory/consolidate — Merge near-duplicates (autoDream lite)
   if (path === '/memory/consolidate' && method === 'POST') {
+    requireMaster(ctx, 'Consolidation (it rewrites other owners\' memories)');
     const threshold = body.threshold || 0.85;
     const dryRun = body.dry_run || false;
     
@@ -767,7 +841,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
     
     const summary = autoSummarize(mem.content, body.max_sentences || 3);
     
-    if (!dryRun) {
+    if (body.dry_run !== true) {
       db.prepare("UPDATE memories SET summary = ?, updated_at = unixepoch() WHERE id = ?").run(summary, body.id);
     }
     
@@ -793,6 +867,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   // POST /memory/dream — Run full autoDream consolidation
   if (path === '/memory/dream' && method === 'POST') {
+    requireMaster(ctx, 'Dream (it archives other owners\' memories)');
     const allMemories = db.prepare("SELECT * FROM memories WHERE workspace_id = ? AND state = 'active' ORDER BY importance DESC").all(workspaceId);
     
     // Step 1: Find and merge duplicates
@@ -850,6 +925,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
   }
 
   if (path === '/admin/token/create' && method === 'POST') {
+    requireMaster(ctx, 'Token minting');
     const ownerName = body.owner || 'unnamed';
     const canShared = body.can_write_shared ? 1 : 0;
     const canPublic = body.can_write_public ? 1 : 0;
@@ -871,12 +947,12 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
     const ents = db.prepare("SELECT * FROM entities WHERE workspace_id = ? AND name LIKE ?").all(workspaceId, `%${name}%`);
     const out = [];
     for (const e of ents) {
-      const mems = db.prepare(`
+      const mems = filterVisible(db.prepare(`
         SELECT m.id, m.content, m.summary, m.kind, m.owner, m.visibility, m.created_at, m.importance
         FROM memories m JOIN memory_entities me ON me.memory_id = m.id
         WHERE me.entity_id = ? AND m.state = 'active'
         ORDER BY m.created_at ASC LIMIT 50
-      `).all(e.id);
+      `).all(e.id), ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query));
       out.push({ entity: e.name, type: e.entity_type, memories: mems });
     }
     return { entity: name, count: out.length, results: out };
@@ -884,6 +960,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   // POST /memory/migrate-owner — Migrate existing records to owner system
   if (path === '/memory/migrate-owner' && method === 'POST') {
+    requireMaster(ctx, 'Owner migration');
     const fromWs = body.from_workspace || 'default';
     const fromOwner = body.from_owner || null;
     const toOwner = body.to_owner || body.default_owner || 'default';
