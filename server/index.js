@@ -670,10 +670,21 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
   // GET /memory/recent
   if (path === '/memory/recent' && method === 'GET') {
     const limit = Math.min(parseInt(query.limit) || 10, 50);
-    const rows = filterVisible(
-      stmts.recentMemories.all(workspaceId, Math.min(limit * 20, 1000)),
-      ctx, DEFAULT_INCLUDE, viewOwnerOf(ctx, body, query)
-    ).slice(0, limit);
+    // v3.4 fix: 原实现先取 limit*20 条再按 owner/visibility 过滤，
+    // 大 owner 的条目会占满窗口，导致小 owner（记忆少）永远返回空。
+    // 改为在 SQL 层过滤，再取 limit。
+    const viewOwner = viewOwnerOf(ctx, body, query);
+    let rows;
+    if (ctx.isMaster && !viewOwner) {
+      rows = stmts.recentMemories.all(workspaceId, limit);
+    } else {
+      const owner = ctx.isMaster ? viewOwner : ctx.callerOwner;
+      rows = db.prepare(
+        "SELECT * FROM memories WHERE workspace_id = ? AND state = 'active' " +
+        "AND (owner = ? OR visibility IN ('shared','public')) " +
+        "ORDER BY created_at DESC LIMIT ?"
+      ).all(workspaceId, owner, limit);
+    }
     return { count: rows.length, results: rows.map(m => ({ ...m, tags: JSON.parse(m.tags || '[]') })) };
   }
 
