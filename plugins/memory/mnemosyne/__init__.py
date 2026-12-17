@@ -422,7 +422,17 @@ class MnemosyneProvider(MemoryProvider):
                 for m in results[:args.get("limit", 10)]:
                     o = m.get("owner", "?")
                     v = m.get("visibility", "?")
-                    lines.append(f"  [{m.get('kind','?')}|{o}|{v}] {(m.get('summary') or m.get('content',''))[:80]}")
+                    summary = str(m.get("summary") or "").strip()
+                    content = str(m.get("content") or "").strip()
+                    head = f"  [{m.get('kind','?')}|{o}|{v}]"
+                    if summary:
+                        head += f" {summary[:200]}"
+                    lines.append(head)
+                    # 结果要能判断相关性：只给 80 字摘要等于看不到答案（2026-12-17）。
+                    if content and content != summary:
+                        lines.append("    " + content.replace("\n", "\n    "))
+                    if m.get("superseded_by"):
+                        lines.append(f"    (superseded_by={m['superseded_by']})")
                 return json.dumps({"success": True, "result": "\n".join(lines)})
             
             elif action == "recent":
