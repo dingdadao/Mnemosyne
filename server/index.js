@@ -616,7 +616,7 @@ async function route(path, method, query, body, clientIp, userAgent, callerToken
 
   if (path === '/memory/search' && method === 'POST') {
     const q = body.query || '';
-    const limit = Math.min(body.limit || 20, 100);
+    const limit = Math.min(body.limit || 10, 100);
     const offset = body.offset || 0;
     const kind = body.kind;
     

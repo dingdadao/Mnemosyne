@@ -150,6 +150,9 @@ GET    /memory/health     — 健康
 POST   /memory/relate     — 关系
 ```
 
+- `POST /memory/search`：`limit` 默认 10（最大 100，2026-12-17 起；旧默认 20）。
+- DSH 插件 `memory_search` 返回已裁剪，只保留 `id/kind/summary/content/tags/created_at/importance/_score/superseded_by/relation/owner/visibility/source_agent`；`content` 全文不截断。默认 `limit=10`。
+
 ---
 
 ## 工具集成

@@ -80,6 +80,24 @@ function textOutput() {
   };
 }
 
+
+/** 检索结果瘦身（2026-12-17）：原始行一条带 23 个字段（_components/审计/访问统计/可见性），
+ *  一次 10 条 17KB、不传 limit 时服务端默认 20 条 40KB；保留正文和判断所需字段，砍诊断/审计字段。 */
+const SLIM_KEEP_FIELDS = ['id', 'kind', 'summary', 'content', 'tags', 'created_at', 'importance', '_score', 'superseded_by', 'relation', 'owner', 'visibility', 'source_agent'];
+function slimMemories(res) {
+  if (!res || !Array.isArray(res.results)) return res;
+  return {
+    ...res,
+    results: res.results.map((m) => {
+      const o = {};
+      for (const k of SLIM_KEEP_FIELDS) {
+        if (m && m[k] !== undefined && m[k] !== null && m[k] !== '') o[k] = m[k];
+      }
+      return o;
+    }),
+  };
+}
+
 // Per-session state
 const sessionState = new Map();
 /** sessionId → { text }  一次性提示，下一次用户消息时清掉。 */
@@ -141,8 +159,7 @@ function sessionIdOf(session) {
   return session.id ?? session.sessionId ?? 'unknown';
 }
 
-// cordis 服务访问守卫：未在 inject 中声明的服务，读取时抛
-// "cannot get property \"tools\" without inject"，插件 fiber 静默 FAILED。
+// cordis 服务访问守卫：未在 inject 里的服务读 ctx 会抛，插件 fiber 静默 FAILED。
 export const inject = ['tools', 'systemPrompt'];
 
 export function apply(ctx, config) {
@@ -163,6 +180,8 @@ export function apply(ctx, config) {
     briefBudget = 1200,
     briefTimeoutMs = 4000,
     briefEveryTurn = false,
+    // 追加端点：主端点返回 403/429/5xx 或网络失败时按序切换（见下方 endpoints 注释）
+    mnemosyneFallbackUrls = [],
   } = config ?? {};
 
   // Validate
@@ -174,16 +193,51 @@ export function apply(ctx, config) {
 
   ctx.logger?.info?.(`[mnemosyne] Connected to ${mnemosyneUrl}, workspace: ${workspace}`);
 
+  // === workspace / owner 覆盖（2026-12-02）===
+  // 原来 body 里写成 `{ ...args, workspace }`，args 永远被覆盖，
+  // 于是飞书会话里调工具只能写 default 个人库，工作记忆和个人操作混在一起。
+  // 现在：调用方传了就优先用它，没传才用插件配置的默认值。
+  // 只放行 [A-Za-z0-9._-] 且 ≤64 字符，防止手滑把 workspace 拼成奇怪的值。
+  const WS_RE = /^[A-Za-z0-9._-]{1,64}$/;
+  const defaultOwner = config?.mnemosyneOwner || 'default';
+  const pickWorkspace = (args) => {
+    const w = typeof args?.workspace === 'string' ? args.workspace.trim() : '';
+    return WS_RE.test(w) ? w : workspace;
+  };
+  const pickOwner = (args) => {
+    const o = typeof args?.owner === 'string' ? args.owner.trim() : '';
+    return WS_RE.test(o) ? o : defaultOwner;
+  };
+
   const authHeaders = () => ({
     'Content-Type': 'application/json',
     Authorization: `Bearer ${mnemosyneToken}`,
   });
 
-  /** 统一请求：任何状态都返回对象，保证满足 output.schema 的 object 根。 */
-  async function callApi(url, init = {}) {
+  // === 端点故障转移（2026-11-17）=============================================
+  // 公网入口 https://mnemosyne.niao.fun 挂在阿里云 ESA（边缘安全加速）后面：
+  //   · WAF 按**请求体内容**判定，命中 <script / onerror= / union select / or 1=1 / ../
+  //     等签名就直接 403（响应无 JSON body、连接被截断，Server: ESA）；
+  //   · query 里带 IP（如 /memory/graph?entity=10.0.0.33）同样 403；
+  //   · 短时间内多次触发后升级成 CC 拦截 —— 那时全路径（含 /health、/）都 403。
+  // 内网 http://10.0.0.33:8790 直连源站，不过 WAF，同样的内容 200 正常入库。
+  // 所以这里做"主端点优先 + 失败切备端点"，并记住上次成功的端点（sticky），
+  // 避免在 CDN 被打死期间每个调用都要先吃一次 403。
+  const endpoints = [...new Set(
+    [mnemosyneUrl, ...(Array.isArray(mnemosyneFallbackUrls) ? mnemosyneFallbackUrls : [mnemosyneFallbackUrls])]
+      .filter((u) => typeof u === 'string' && u.trim().length > 0)
+      .map((u) => u.trim().replace(/\/+$/, '')),
+  )];
+  let preferredEndpoint = 0;
+  bootMark(`endpoints=${endpoints.join(',')}`);
+
+  const FAILOVER_STATUS = new Set([403, 429, 500, 502, 503, 504]);
+
+  /** 单次请求：任何状态都返回对象，保证满足 output.schema 的 object 根。 */
+  async function rawCall(url, init, timeout) {
     let res;
     try {
-      res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeout) });
     } catch (error) {
       return { ok: false, error: `network: ${error?.message || String(error)}`, url };
     }
@@ -194,8 +248,43 @@ export function apply(ctx, config) {
       try { parsed = JSON.parse(raw); } catch { parsed = { raw }; }
     }
     const body = asObject(parsed);
-    if (!res.ok) return { ok: false, status: res.status, ...body };
-    return { ok: true, status: res.status, ...body };
+    if (!res.ok) return { ok: false, status: res.status, ...body, url };
+    return { ok: true, status: res.status, ...body, url };
+  }
+
+  /**
+   * 按 sticky 顺序打端点。只有 403/429/5xx 和网络失败才切换；
+   * 401/400/404 是上游真实答复，换端点也一样，原样返回（brief 的 404 降级靠这个）。
+   */
+  async function callApi(path, init = {}, opts = {}) {
+    const timeout = Number.isFinite(opts.timeout) ? opts.timeout : timeoutMs;
+    const baseInit = { ...init };
+    delete baseInit.signal; // 每个端点要一份全新的超时信号，旧的可能已 abort
+    const order = [...new Set([preferredEndpoint, ...endpoints.keys()])];
+    let last = { ok: false, error: 'network: no endpoint configured', url: path };
+    for (let i = 0; i < order.length; i += 1) {
+      const idx = order[i];
+      const target = path.startsWith('/') ? `${endpoints[idx]}${path}` : path;
+      last = await rawCall(target, baseInit, timeout);
+      if (last.ok) {
+        if (preferredEndpoint !== idx) bootMark(`endpoint switched to ${endpoints[idx]}`);
+        preferredEndpoint = idx;
+        return last;
+      }
+      const shouldFailover = last.status === undefined || FAILOVER_STATUS.has(last.status);
+      if (!shouldFailover) return last;
+      if (i < order.length - 1) bootMark(`failover ${endpoints[idx]} status=${last.status ?? last.error}`);
+    }
+    // 只给"CDN 挡的 403"附诊断；后端自己的 403（写 shared 无权限）带 error 字段，保持原样。
+    if (last?.status === 403 && !last?.error) {
+      last = {
+        ...last,
+        hint:
+          '403 来自阿里云 ESA（CDN/WAF），不是 Mnemosyne 后端：请求体触发 WAF 签名，或已升级为 CC 拦截。' +
+          '内网直连 http://10.0.0.33:8790 可绕过；公网侧需在 ESA 控制台给 /memory/* 加 WAF 例外并放宽 CC 阈值。',
+      };
+    }
+    return last;
   }
 
   // === Tool Definitions ===
@@ -206,6 +295,8 @@ export function apply(ctx, config) {
       parameters: {
         type: 'object',
         properties: {
+          workspace: { type: 'string', description: '记忆库 workspace；不传用插件默认（飞书工作库 dadao-work）' },
+          owner: { type: 'string', description: '记忆归属 owner；不传用插件默认' },
           content: { type: 'string', description: 'The memory content' },
           kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'procedure', 'error'], description: 'Memory type' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Tags for categorization' },
@@ -218,13 +309,13 @@ export function apply(ctx, config) {
       isConcurrencySafe: () => true,
       presentCall: (args) => ({ card: 'generic', title: 'memory_save', kind: 'other', rawInput: args }),
       async execute(args) {
-        return callApi(`${mnemosyneUrl}/memory/save`, {
+        return callApi('/memory/save', {
           method: 'POST',
           headers: authHeaders(),
           body: JSON.stringify({
             ...args,
-            workspace,
-            owner: config?.mnemosyneOwner || 'default',
+            workspace: pickWorkspace(args),
+            owner: pickOwner(args),
           }),
         });
       },
@@ -235,9 +326,11 @@ export function apply(ctx, config) {
       parameters: {
         type: 'object',
         properties: {
+          workspace: { type: 'string', description: '记忆库 workspace；不传用插件默认（飞书工作库 dadao-work）' },
+          owner: { type: 'string', description: '记忆归属 owner；不传用插件默认' },
           query: { type: 'string', description: 'Search query' },
           kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'procedure', 'error'] },
-          limit: { type: 'number', description: 'Max results (default 10)' },
+          limit: { type: 'number', description: 'Max results (default 10, max 100)' },
         },
         required: ['query'],
       },
@@ -245,11 +338,13 @@ export function apply(ctx, config) {
       isConcurrencySafe: () => true,
       presentCall: (args) => ({ card: 'generic', title: 'memory_search', kind: 'search', rawInput: args }),
       async execute(args) {
-        return callApi(`${mnemosyneUrl}/memory/search`, {
+        const limit = Number.isFinite(args?.limit) ? Math.min(Math.max(1, Math.floor(args.limit)), 100) : 10;
+        const r = await callApi('/memory/search', {
           method: 'POST',
           headers: authHeaders(),
-          body: JSON.stringify({ ...args, workspace }),
+          body: JSON.stringify({ ...args, limit, workspace: pickWorkspace(args), owner: pickOwner(args) }),
         });
+        return slimMemories(r);
       },
     },
     {
@@ -258,6 +353,8 @@ export function apply(ctx, config) {
       parameters: {
         type: 'object',
         properties: {
+          workspace: { type: 'string', description: '记忆库 workspace；不传用插件默认（飞书工作库 dadao-work）' },
+          owner: { type: 'string', description: '记忆归属 owner；不传用插件默认' },
           limit: { type: 'number', description: 'Max results (default 10)' },
         },
       },
@@ -266,9 +363,9 @@ export function apply(ctx, config) {
       presentCall: (args) => ({ card: 'generic', title: 'memory_recent', kind: 'other', rawInput: args }),
       async execute(args) {
         const limit = Number.isFinite(args?.limit) ? args.limit : 10;
-        return callApi(`${mnemosyneUrl}/memory/recent?workspace=${encodeURIComponent(workspace)}&limit=${limit}`, {
+        return slimMemories(await callApi(`/memory/recent?workspace=${encodeURIComponent(pickWorkspace(args))}&limit=${limit}`, {
           headers: authHeaders(),
-        });
+        }));
       },
     },
     {
@@ -277,6 +374,8 @@ export function apply(ctx, config) {
       parameters: {
         type: 'object',
         properties: {
+          workspace: { type: 'string', description: '记忆库 workspace；不传用插件默认（飞书工作库 dadao-work）' },
+          owner: { type: 'string', description: '记忆归属 owner；不传用插件默认' },
           from: { type: 'number', description: 'Unix timestamp (seconds)' },
           to: { type: 'number', description: 'Unix timestamp (seconds)' },
           limit: { type: 'number', description: 'Max results (default 50)' },
@@ -287,12 +386,12 @@ export function apply(ctx, config) {
       presentCall: (args) => ({ card: 'generic', title: 'memory_timeline', kind: 'other', rawInput: args }),
       async execute(args) {
         const params = new URLSearchParams({
-          workspace,
+          workspace: pickWorkspace(args),
           from: String(args?.from ?? 0),
           to: String(args?.to ?? Math.floor(Date.now() / 1000)),
           limit: String(args?.limit ?? 50),
         });
-        return callApi(`${mnemosyneUrl}/memory/timeline?${params}`, { headers: authHeaders() });
+        return slimMemories(await callApi(`/memory/timeline?${params}`, { headers: authHeaders() }));
       },
     },
     {
@@ -303,13 +402,15 @@ export function apply(ctx, config) {
       parameters: {
         type: 'object',
         properties: {
+          workspace: { type: 'string', description: '记忆库 workspace；不传用插件默认（飞书工作库 dadao-work）' },
+          owner: { type: 'string', description: '记忆归属 owner；不传用插件默认' },
           goal: { type: 'string', description: '你当前要做的事，用来筛相关记忆' },
           budget: { type: 'number', description: '字符预算，默认 1200' },
         },
         required: ['goal'],
       },
       output: textOutput(),
-      execute: async (args) => requestBrief(args?.goal, args?.budget),
+      execute: async (args) => requestBrief(args?.goal, args?.budget, pickWorkspace(args), pickOwner(args)),
     },
   ];
 
@@ -356,6 +457,10 @@ export function apply(ctx, config) {
           '- A user preference that should survive the session',
           '',
           'Do not call these on trivial questions. Prefer one targeted `memory_search` over many.',
+          '',
+          `**Workspace:** these tools default to workspace \`${workspace}\` / owner \`${defaultOwner}\`.`,
+          'Pass `workspace` (and `owner`) when the current session belongs to another library —',
+          'e.g. the Feishu bot keeps its work notes in `dadao-work`, not in the personal `default`.',
         ].join('\n'),
       });
       bootMark('prompt section registered: memory-central');
@@ -456,31 +561,32 @@ export function apply(ctx, config) {
     return text;
   }
 
-  async function requestBrief(goal, budgetOverride) {
+  async function requestBrief(goal, budgetOverride, wsOverride, ownerOverride) {
     const budget = budgetOverride || briefBudget;
-    const data = await callApi(`${mnemosyneUrl}/memory/brief`, {
+    const ws = wsOverride || workspace;
+    const owner = ownerOverride || defaultOwner;
+    const data = await callApi('/memory/brief', {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ workspace, goal: String(goal || '').slice(0, 400), budget }),
-      signal: AbortSignal.timeout(briefTimeoutMs),
-    });
+      body: JSON.stringify({ workspace: ws, owner, goal: String(goal || '').slice(0, 400), budget }),
+    }, { timeout: briefTimeoutMs });
     const native = typeof data?.text === 'string' ? data.text : '';
     if (data?.ok !== false && native) {
       return { ok: true, text: native, stats: data?.stats || {}, source: 'brief' };
     }
     // 服务端是 v3.0.x 部署时 /memory/brief 返回 404：降级为 search + recent 本地合成。
     try {
-      const found = await callApi(`${mnemosyneUrl}/memory/search`, {
+      const found = await callApi('/memory/search', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ workspace, query: String(goal || '').slice(0, 400), limit: 8 }),
-        signal: AbortSignal.timeout(briefTimeoutMs),
-      });
+        body: JSON.stringify({ workspace: ws, owner, query: String(goal || '').slice(0, 400), limit: 8 }),
+      }, { timeout: briefTimeoutMs });
       let items = Array.isArray(found?.results) ? found.results : [];
       if (items.length === 0) {
         const recent = await callApi(
-          `${mnemosyneUrl}/memory/recent?workspace=${encodeURIComponent(workspace)}&limit=6`,
-          { headers: authHeaders(), signal: AbortSignal.timeout(briefTimeoutMs) },
+          `/memory/recent?workspace=${encodeURIComponent(ws)}&limit=6`,
+          { headers: authHeaders() },
+          { timeout: briefTimeoutMs },
         );
         items = Array.isArray(recent?.results) ? recent.results : [];
       }
@@ -609,7 +715,7 @@ export function apply(ctx, config) {
                 state.hintsGiven++;
                 pushHint(
                   sessionId,
-                  `> [Mnemosyne] This looks like a continuation or an explicit memory request. Call \`memory_search\` with query: "${query.slice(0, 60)}"`,
+                  `> [Mnemosyne] This looks like a continuation or an explicit memory request. Call \`memory_search\` with query: "${query.slice(0, 60)}" — and pass this session's workspace/owner (follow the memory line when present), not the personal default.`,
                 );
               }
               state.lastUserMessage = originalText;
